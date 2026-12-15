@@ -110,11 +110,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'save_price') {
         $factoryId = (int)($_POST['factory_id'] ?? 0);
         $monthIn   = trim($_POST['price_month'] ?? date('Y-m')); // "YYYY-MM"
-        $price     = (float)($_POST['price_per_kg'] ?? -1);
+        $price     = (float)($_POST['price_per_kg'] ?? -1); // Normal Leaf price
         if (!$factoryId || !$monthIn || $price < 0) {
-            flash('error', 'Factory, month and a valid price are required.');
+            flash('error', 'Factory, month and a valid Normal Leaf price are required.');
             redirect('/factory-management.php?tab=prices');
         }
+        // Good Leaf price is optional — blank means "this month has only one
+        // price", stored as NULL so good leaf falls back to the normal price.
+        $goodPriceIn = trim($_POST['good_leaf_price_per_kg'] ?? '');
+        $goodPrice   = ($goodPriceIn === '') ? null : (float)$goodPriceIn;
+        if ($goodPrice !== null && $goodPrice < 0) {
+            flash('error', 'Good Leaf price cannot be negative.');
+            redirect('/factory-management.php?tab=prices');
+        }
+        $leafReady = factoryLeafGradesReady();
         $priceMonth = date('Y-m-01', strtotime($monthIn . '-01'));
 
         // Receipt upload is optional — the browser already compresses it to
@@ -141,24 +150,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
+        // Upsert built from optional parts: the good-leaf price column only
+        // exists once migration_factory_leaf_grades.sql has run, and the
+        // receipt column once migration_factory_price_receipt.sql has.
+        $savePrice = function ($withReceipt) use ($estateId, $factoryId, $priceMonth, $price, $goodPrice, $receiptFile, $uid, $leafReady) {
+            $cols = ['estate_id', 'factory_id', 'price_month', 'price_per_kg', 'created_by'];
+            $vals = [$estateId, $factoryId, $priceMonth, $price, $uid];
+            $upd  = ['price_per_kg=VALUES(price_per_kg)'];
+            if ($leafReady) {
+                $cols[] = 'good_leaf_price_per_kg'; $vals[] = $goodPrice;
+                $upd[]  = 'good_leaf_price_per_kg=VALUES(good_leaf_price_per_kg)';
+            }
+            if ($withReceipt) {
+                $cols[] = 'receipt_file'; $vals[] = $receiptFile;
+                $upd[]  = 'receipt_file=VALUES(receipt_file)';
+            }
+            DB::execute("INSERT INTO factory_prices (" . implode(',', $cols) . ")
+                VALUES (" . implode(',', array_fill(0, count($cols), '?')) . ")
+                ON DUPLICATE KEY UPDATE " . implode(', ', $upd) . ", updated_at=NOW()", $vals);
+        };
+
         $savedWithReceipt = false;
         if ($receiptFile) {
             // Wrapped in try/catch: if migration_factory_price_receipt.sql
             // hasn't been run yet, fall back to saving without the receipt
             // rather than fatal-erroring on the unknown column.
             try {
-                DB::execute("INSERT INTO factory_prices (estate_id,factory_id,price_month,price_per_kg,receipt_file,created_by)
-                    VALUES (?,?,?,?,?,?)
-                    ON DUPLICATE KEY UPDATE price_per_kg=?, receipt_file=?, updated_at=NOW()",
-                    [$estateId, $factoryId, $priceMonth, $price, $receiptFile, $uid, $price, $receiptFile]);
+                $savePrice(true);
                 $savedWithReceipt = true;
             } catch (Exception $e) { $savedWithReceipt = false; }
         }
         if (!$savedWithReceipt) {
-            DB::execute("INSERT INTO factory_prices (estate_id,factory_id,price_month,price_per_kg,created_by)
-                VALUES (?,?,?,?,?)
-                ON DUPLICATE KEY UPDATE price_per_kg=?, updated_at=NOW()",
-                [$estateId, $factoryId, $priceMonth, $price, $uid, $price]);
+            $savePrice(false);
         }
         flash('success', 'Price saved.');
         [$mYear, $mNum] = explode('-', $monthIn);
@@ -196,10 +219,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ], fn($v) => $v !== ''));
 
         if (!$deliveryDate) { flash('error', 'Missing delivery date.'); redirect($backTo); }
-        DB::execute("INSERT INTO factory_deliveries (estate_id, delivery_date, factory_id, factory_weight, created_by)
-            VALUES (?,?,?,?,?)
-            ON DUPLICATE KEY UPDATE factory_id=VALUES(factory_id), factory_weight=VALUES(factory_weight), updated_at=NOW()",
-            [$estateId, $deliveryDate, $factoryId, $weight, $uid]);
+
+        // Optional Good / Normal leaf split. Only Good Leaf KG is stored;
+        // Normal Leaf is always total − good, so the two parts always add
+        // up to the total factory weight. Unticking "Split" clears it.
+        $leafReady  = factoryLeafGradesReady();
+        $goodWeight = null;
+        if ($leafReady && !empty($_POST['split_leaf'])) {
+            $goodIn = trim($_POST['good_leaf_weight'] ?? '');
+            if ($weight === null) {
+                flash('error', 'Enter the Total Factory Weight before splitting it by leaf type.');
+                redirect($backTo);
+            }
+            if ($goodIn === '' || !is_numeric($goodIn)) {
+                flash('error', 'Enter the Good Leaf weight, or untick "Split Leaf Weight".');
+                redirect($backTo);
+            }
+            $goodWeight = round((float)$goodIn, 2);
+            if ($goodWeight < 0) {
+                flash('error', 'Good Leaf weight cannot be negative.');
+                redirect($backTo);
+            }
+            if ($goodWeight > round($weight, 2)) {
+                flash('error', 'Good Leaf weight (' . number_format($goodWeight, 2) . ' kg) cannot exceed the Total Factory Weight (' . number_format($weight, 2) . ' kg).');
+                redirect($backTo);
+            }
+        }
+
+        if ($leafReady) {
+            DB::execute("INSERT INTO factory_deliveries (estate_id, delivery_date, factory_id, factory_weight, good_leaf_weight, created_by)
+                VALUES (?,?,?,?,?,?)
+                ON DUPLICATE KEY UPDATE factory_id=VALUES(factory_id), factory_weight=VALUES(factory_weight),
+                    good_leaf_weight=VALUES(good_leaf_weight), updated_at=NOW()",
+                [$estateId, $deliveryDate, $factoryId, $weight, $goodWeight, $uid]);
+        } else {
+            DB::execute("INSERT INTO factory_deliveries (estate_id, delivery_date, factory_id, factory_weight, created_by)
+                VALUES (?,?,?,?,?)
+                ON DUPLICATE KEY UPDATE factory_id=VALUES(factory_id), factory_weight=VALUES(factory_weight), updated_at=NOW()",
+                [$estateId, $deliveryDate, $factoryId, $weight, $uid]);
+        }
         flash('success', 'Delivery updated.');
         redirect($backTo);
     }
@@ -241,6 +299,10 @@ try {
     $receiptColumnReady = false;
 }
 
+// Good/Normal leaf pricing + delivery split (migration_factory_leaf_grades.sql).
+// Same idea: the page works without it, the extra fields just stay hidden.
+$leafReady = $factoriesReady && factoryLeafGradesReady();
+
 // Preset expense categories (Other allows free text via the description field)
 $fmExpenseCategories = ['Fertilizer', 'Chemicals', 'Transport', 'Repairs & Maintenance', 'Equipment', 'Labour', 'Miscellaneous', 'Other'];
 
@@ -263,14 +325,22 @@ if ($factoriesReady) {
     $filterMonthStart = $filterMonth . '-01';
     $filterMonthLabel = date('F Y', strtotime($filterMonthStart));
 
-    $curPrices   = DB::fetchAll("SELECT factory_id, price_per_kg FROM factory_prices WHERE estate_id=? AND price_month=?", [$estateId, $filterMonthStart]);
-    $curPriceMap = array_column($curPrices, 'price_per_kg', 'factory_id');
+    // Good/Normal leaf columns are selected as NULL until the leaf-grades
+    // migration is run, so every query below works either way.
+    $fdGoodCol = $leafReady ? 'fd.good_leaf_weight' : 'NULL';
+    $fpGoodCol = $leafReady ? 'fp.good_leaf_price_per_kg' : 'NULL';
+
+    $curPrices   = DB::fetchAll("SELECT factory_id, price_per_kg, " . ($leafReady ? 'good_leaf_price_per_kg' : 'NULL') . " as good_leaf_price_per_kg
+        FROM factory_prices WHERE estate_id=? AND price_month=?", [$estateId, $filterMonthStart]);
+    $curPriceMap     = array_column($curPrices, 'price_per_kg', 'factory_id');           // Normal Leaf
+    $curGoodPriceMap = array_column($curPrices, 'good_leaf_price_per_kg', 'factory_id'); // Good Leaf (may be NULL)
 
     // Daily plucking totals (whole estate, all workers/sections combined —
     // one number per day) with whatever factory has been assigned to that
     // day, if any. This is the base dataset for Overview + Deliveries.
     $thisMonthDaily = DB::fetchAll("SELECT dk.assignment_date, dk.total_kg,
-            fd.factory_id, fd.factory_weight, f.name as factory_name, fp.price_per_kg
+            fd.factory_id, fd.factory_weight, $fdGoodCol as good_leaf_weight,
+            f.name as factory_name, fp.price_per_kg, $fpGoodCol as good_leaf_price_per_kg
         FROM (
             SELECT da.assignment_date, SUM(da.quantity) as total_kg
             FROM daily_assignments da
@@ -289,13 +359,13 @@ if ($factoriesReady) {
     foreach ($thisMonthDaily as $row) {
         if (empty($row['factory_id'])) continue;
         $fid = $row['factory_id'];
-        if (!isset($factoryMonthMap[$fid])) $factoryMonthMap[$fid] = ['kg' => 0.0, 'count' => 0, 'value' => 0.0];
+        if (!isset($factoryMonthMap[$fid])) $factoryMonthMap[$fid] = ['kg' => 0.0, 'good_kg' => 0.0, 'count' => 0, 'value' => 0.0];
         $factoryMonthMap[$fid]['count']++;
         if ($row['factory_weight'] !== null) {
-            $factoryMonthMap[$fid]['kg'] += (float)$row['factory_weight'];
-            if ($row['price_per_kg'] !== null) {
-                $factoryMonthMap[$fid]['value'] += (float)$row['factory_weight'] * (float)$row['price_per_kg'];
-            }
+            $factoryMonthMap[$fid]['kg']      += (float)$row['factory_weight'];
+            $factoryMonthMap[$fid]['good_kg'] += (float)($row['good_leaf_weight'] ?? 0);
+            $rev = factoryDeliveryRevenue($row['factory_weight'], $row['good_leaf_weight'], $row['price_per_kg'], $row['good_leaf_price_per_kg']);
+            if ($rev) $factoryMonthMap[$fid]['value'] += $rev['total'];
         }
     }
 
@@ -319,7 +389,7 @@ if ($factoriesReady) {
 
     // Recent deliveries (last 10 days that have a factory assigned, any month)
     $recentDeliveries = DB::fetchAll("SELECT dk.assignment_date, dk.total_kg,
-            fd.factory_weight, f.name as factory_name
+            fd.factory_weight, $fdGoodCol as good_leaf_weight, f.name as factory_name
         FROM (
             SELECT da.assignment_date, SUM(da.quantity) as total_kg
             FROM daily_assignments da
@@ -348,7 +418,8 @@ if ($factoriesReady) {
     }
 
     $deliveries = DB::fetchAll("SELECT dk.assignment_date, dk.total_kg,
-            fd.factory_id, fd.factory_weight, f.name as factory_name, fp.price_per_kg
+            fd.factory_id, fd.factory_weight, $fdGoodCol as good_leaf_weight,
+            f.name as factory_name, fp.price_per_kg, $fpGoodCol as good_leaf_price_per_kg
         FROM (
             SELECT da.assignment_date, SUM(da.quantity) as total_kg
             FROM daily_assignments da
@@ -365,9 +436,10 @@ if ($factoriesReady) {
 
     $delivTotalPluck     = array_sum(array_column($deliveries, 'total_kg'));
     $delivTotalFactoryKg = array_sum(array_map(fn($d) => $d['factory_weight'] !== null ? (float)$d['factory_weight'] : 0, $deliveries));
+    $delivTotalGoodKg    = array_sum(array_map(fn($d) => $d['factory_weight'] !== null ? (float)($d['good_leaf_weight'] ?? 0) : 0, $deliveries));
     $delivTotalValue     = array_sum(array_map(function ($d) {
-        if ($d['factory_weight'] === null || $d['price_per_kg'] === null) return 0;
-        return (float)$d['factory_weight'] * (float)$d['price_per_kg'];
+        $rev = factoryDeliveryRevenue($d['factory_weight'], $d['good_leaf_weight'], $d['price_per_kg'], $d['good_leaf_price_per_kg']);
+        return $rev ? $rev['total'] : 0;
     }, $deliveries));
 
     // ── FACTORY EXPENSES TAB: uses the shared Year/Month + Factory filter ──
@@ -396,6 +468,16 @@ if ($factoriesReady) {
     $priceMonthDate = $priceMonthSel . '-01';
     $pricesThisMonth = DB::fetchAll("SELECT * FROM factory_prices WHERE estate_id=? AND price_month=?", [$estateId, $priceMonthDate]);
     $priceMap        = array_column($pricesThisMonth, null, 'factory_id');
+
+    // Normal Leaf + Good Leaf price per factory for the Deliveries month,
+    // handed to the browser for the live revenue preview while splitting.
+    $fmPriceJs = [];
+    foreach ($curPrices as $cp) {
+        $fmPriceJs[(int)$cp['factory_id']] = [
+            'normal' => (float)$cp['price_per_kg'],
+            'good'   => $cp['good_leaf_price_per_kg'] !== null ? (float)$cp['good_leaf_price_per_kg'] : null,
+        ];
+    }
 
     $priceHistory = DB::fetchAll("SELECT fp.*, f.name as factory_name FROM factory_prices fp
         JOIN factories f ON fp.factory_id=f.id
@@ -492,6 +574,17 @@ require_once __DIR__ . '/includes/header.php';
 .fm-diff-pos { color: var(--green-600); font-weight:600; }
 .fm-weight-input { width:90px;padding:5px 8px;font-size:12px;border:1px solid #d8ddd5;border-radius:6px;text-align:right; }
 .fm-overview-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+/* Good / Normal leaf split */
+.fm-split-toggle { display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;color:var(--gray-500);cursor:pointer;white-space:nowrap;user-select:none; }
+.fm-split-toggle input { margin:0;accent-color:var(--green-600); }
+.fm-split-row { flex-basis:100%;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 9px;margin-top:2px;background:var(--green-50);border:1px dashed var(--green-200, #bbf7d0);border-radius:6px;font-size:11px;color:var(--gray-500); }
+.fm-split-row[hidden] { display:none; }
+.fm-split-row label { font-weight:600;color:var(--green-800);white-space:nowrap; }
+.fm-split-normal { font-weight:700;color:var(--green-900);white-space:nowrap; }
+.fm-split-est { margin-left:auto;font-weight:700;color:var(--amber-800);white-space:nowrap; }
+.fm-split-err { flex-basis:100%;color:var(--red-600);font-weight:600; }
+.fm-leaf-sub { display:block;font-size:10.5px;font-weight:500;color:var(--gray-400);white-space:nowrap;line-height:1.5; }
+.fm-leaf-sub b { color:var(--green-700);font-weight:700; }
 
 @media (max-width: 900px) {
   .fm-overview-grid { grid-template-columns: 1fr 1fr; }
@@ -644,7 +737,7 @@ require_once __DIR__ . '/includes/header.php';
           <div style="height:6px;background:var(--gray-50);border-radius:4px;overflow:hidden;margin-bottom:3px">
             <div style="width:<?= $share ?>%;height:100%;background:linear-gradient(90deg,var(--green-400),var(--green-600));border-radius:4px"></div>
           </div>
-          <div style="font-size:10px;color:var(--gray-400)"><?= number_format($stat['kg'], 0) ?> kg · <?= $share ?>%</div>
+          <div style="font-size:10px;color:var(--gray-400)"><?= number_format($stat['kg'], 0) ?> kg · <?= $share ?>%<?php if ($stat['good_kg'] > 0): ?> · <?= number_format($stat['good_kg'], 0) ?> kg good leaf<?php endif; ?></div>
         </div>
         <?php endforeach; ?>
       <?php else: ?>
@@ -677,7 +770,12 @@ require_once __DIR__ . '/includes/header.php';
             <td><?= fmtDate($r['assignment_date']) ?></td>
             <td><?= sanitize($r['factory_name']) ?></td>
             <td style="text-align:right"><?= number_format($r['total_kg'], 1) ?></td>
-            <td style="text-align:right"><?= $r['factory_weight'] !== null ? number_format($r['factory_weight'], 1) : '—' ?></td>
+            <td style="text-align:right">
+              <?= $r['factory_weight'] !== null ? number_format($r['factory_weight'], 1) : '—' ?>
+              <?php if ($r['factory_weight'] !== null && $r['good_leaf_weight'] !== null): ?>
+              <span class="fm-leaf-sub">Good <?= number_format($r['good_leaf_weight'], 1) ?> · Normal <?= number_format((float)$r['factory_weight'] - (float)$r['good_leaf_weight'], 1) ?></span>
+              <?php endif; ?>
+            </td>
             <td style="text-align:right" class="<?= $diff === null ? '' : ($diff > 0 ? 'fm-diff-neg' : ($diff < 0 ? 'fm-diff-pos' : '')) ?>">
               <?= $diff === null ? '—' : number_format($diff, 1) ?>
             </td>
@@ -711,7 +809,10 @@ require_once __DIR__ . '/includes/header.php';
           <?php foreach ($factories as $f): $stat = $factoryMonthMap[$f['id']] ?? ['kg' => 0, 'value' => 0]; ?>
           <tr>
             <td><strong><?= sanitize($f['name']) ?></strong><?php if ($f['location']): ?><div style="font-size:11px;color:var(--gray-400)"><?= sanitize($f['location']) ?></div><?php endif; ?></td>
-            <td style="text-align:right"><?= isset($curPriceMap[$f['id']]) ? number_format($curPriceMap[$f['id']], 2) : '—' ?></td>
+            <td style="text-align:right">
+              <?= isset($curPriceMap[$f['id']]) ? number_format($curPriceMap[$f['id']], 2) : '—' ?>
+              <?php if (isset($curGoodPriceMap[$f['id']])): ?><span class="fm-leaf-sub">Good <b><?= number_format($curGoodPriceMap[$f['id']], 2) ?></b></span><?php endif; ?>
+            </td>
             <td style="text-align:right"><?= number_format($stat['kg'], 0) ?></td>
             <td style="text-align:right"><?= money($stat['value']) ?></td>
             <td><?= pill($f['is_active'] ? 'Active' : 'Inactive', $f['is_active'] ? 'active' : 'inactive') ?></td>
@@ -782,7 +883,10 @@ require_once __DIR__ . '/includes/header.php';
           <tr>
             <td><strong><?= sanitize($f['name']) ?></strong></td>
             <td><?= sanitize($f['location']) ?: '—' ?></td>
-            <td style="text-align:right"><?= isset($curPriceMap[$f['id']]) ? 'Rs. ' . number_format($curPriceMap[$f['id']], 2) : '—' ?></td>
+            <td style="text-align:right">
+              <?= isset($curPriceMap[$f['id']]) ? 'Rs. ' . number_format($curPriceMap[$f['id']], 2) : '—' ?>
+              <?php if (isset($curGoodPriceMap[$f['id']])): ?><span class="fm-leaf-sub">Good <b>Rs. <?= number_format($curGoodPriceMap[$f['id']], 2) ?></b></span><?php endif; ?>
+            </td>
             <td style="text-align:right"><?= $stat['count'] ?></td>
             <td><?= pill($f['is_active'] ? 'Active' : 'Inactive', $f['is_active'] ? 'active' : 'inactive') ?></td>
             <td>
@@ -825,6 +929,11 @@ require_once __DIR__ . '/includes/header.php';
     <div class="stat-card">
       <div class="stat-label"><i class="ti ti-building-factory-2"></i> Total Factory Weight</div>
       <div class="stat-value"><?= number_format($delivTotalFactoryKg, 0) ?> kg</div>
+      <?php if ($delivTotalGoodKg > 0): ?>
+      <div style="font-size:11px;color:var(--gray-400);margin-top:4px">
+        Good Leaf <?= number_format($delivTotalGoodKg, 0) ?> kg · Normal Leaf <?= number_format($delivTotalFactoryKg - $delivTotalGoodKg, 0) ?> kg
+      </div>
+      <?php endif; ?>
     </div>
     <div class="stat-card amber">
       <div class="stat-label"><i class="ti ti-coin"></i> Total Value</div>
@@ -853,7 +962,9 @@ require_once __DIR__ . '/includes/header.php';
         <tbody>
           <?php foreach ($deliveries as $d):
             $diff   = $d['factory_weight'] !== null ? ((float)$d['total_kg'] - (float)$d['factory_weight']) : null;
-            $value  = ($d['factory_weight'] !== null && $d['price_per_kg'] !== null) ? (float)$d['factory_weight'] * (float)$d['price_per_kg'] : null;
+            $rev    = factoryDeliveryRevenue($d['factory_weight'], $d['good_leaf_weight'], $d['price_per_kg'], $d['good_leaf_price_per_kg']);
+            $value  = $rev ? $rev['total'] : null;
+            $isSplit = $d['good_leaf_weight'] !== null;
             $status = $d['factory_id'] === null ? 'unassigned' : ($d['factory_weight'] !== null ? 'received' : 'pending');
             $statusLabel = ['unassigned' => 'Unassigned', 'pending' => 'Pending', 'received' => 'Received'][$status];
             $statusClass = ['unassigned' => 'fm-status-pending', 'pending' => 'fm-status-pending', 'received' => 'fm-status-received'][$status];
@@ -862,28 +973,57 @@ require_once __DIR__ . '/includes/header.php';
             <td><?= fmtDate($d['assignment_date']) ?></td>
             <td style="text-align:right"><?= number_format($d['total_kg'], 1) ?></td>
             <td colspan="2">
-              <form method="POST" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <form method="POST" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap" onsubmit="return fmValidateSplit(this)">
                 <input type="hidden" name="action" value="update_delivery">
                 <input type="hidden" name="delivery_date" value="<?= $d['assignment_date'] ?>">
                 <input type="hidden" name="ret_factory" value="<?= sanitize($filterFactory) ?>">
                 <input type="hidden" name="ret_year" value="<?= sanitize($filterYear) ?>">
                 <input type="hidden" name="ret_monthnum" value="<?= sanitize($filterMonthNum) ?>">
-                <select name="factory_id" style="font-size:12px;padding:5px 8px;border:1px solid #d8ddd5;border-radius:6px">
+                <select name="factory_id" style="font-size:12px;padding:5px 8px;border:1px solid #d8ddd5;border-radius:6px" onchange="fmSplitUpdate(this.form)">
                   <option value="">— Unassigned —</option>
                   <?php foreach ($factories as $f): ?>
                   <option value="<?= $f['id'] ?>" <?= (int)$d['factory_id'] === (int)$f['id'] ? 'selected' : '' ?>><?= sanitize($f['name']) ?></option>
                   <?php endforeach; ?>
                 </select>
                 <input type="number" name="factory_weight" class="fm-weight-input" step="0.01" min="0"
-                       value="<?= $d['factory_weight'] !== null ? $d['factory_weight'] : '' ?>" placeholder="Factory KG">
+                       value="<?= $d['factory_weight'] !== null ? $d['factory_weight'] : '' ?>" placeholder="Factory KG"
+                       oninput="fmSplitUpdate(this.form)">
+                <?php if ($leafReady): ?>
+                <label class="fm-split-toggle" title="Split the factory weight into Good Leaf and Normal Leaf">
+                  <input type="checkbox" name="split_leaf" value="1" <?= $isSplit ? 'checked' : '' ?> onchange="fmToggleSplit(this)"> Split
+                </label>
+                <?php endif; ?>
                 <button type="submit" class="btn btn-outline btn-sm" title="Save"><i class="ti ti-check"></i></button>
+                <?php if ($leafReady): ?>
+                <div class="fm-split-row" <?= $isSplit ? '' : 'hidden' ?>>
+                  <span>Total Factory Weight: <b class="fm-split-normal" data-split="total">—</b></span>
+                  <label>Good Leaf (KG)</label>
+                  <input type="number" name="good_leaf_weight" class="fm-weight-input" step="0.01" min="0"
+                         value="<?= $isSplit ? $d['good_leaf_weight'] : '' ?>" placeholder="Good KG"
+                         oninput="fmSplitUpdate(this.form)">
+                  <span>Normal Leaf (KG): <b class="fm-split-normal" data-split="normal">—</b></span>
+                  <span class="fm-split-est" data-split="est"></span>
+                  <span class="fm-split-err" data-split="err" hidden></span>
+                </div>
+                <?php endif; ?>
               </form>
             </td>
             <td style="text-align:right" class="<?= $diff === null ? '' : ($diff > 0 ? 'fm-diff-neg' : ($diff < 0 ? 'fm-diff-pos' : '')) ?>">
               <?= $diff === null ? '—' : number_format($diff, 1) ?>
             </td>
-            <td style="text-align:right"><?= $d['price_per_kg'] !== null ? number_format($d['price_per_kg'], 2) : '—' ?></td>
-            <td style="text-align:right;font-weight:700"><?= $value !== null ? money($value) : '—' ?></td>
+            <td style="text-align:right">
+              <?= $d['price_per_kg'] !== null ? number_format($d['price_per_kg'], 2) : '—' ?>
+              <?php if ($d['price_per_kg'] !== null && $d['good_leaf_price_per_kg'] !== null): ?>
+              <span class="fm-leaf-sub">Good <b><?= number_format($d['good_leaf_price_per_kg'], 2) ?></b></span>
+              <?php endif; ?>
+            </td>
+            <td style="text-align:right;font-weight:700">
+              <?= $value !== null ? money($value) : '—' ?>
+              <?php if ($rev && $rev['split']): ?>
+              <span class="fm-leaf-sub">Good <?= number_format($rev['good_kg'], 1) ?> × <?= number_format($rev['good_price'], 2) ?> = <b><?= number_format($rev['good_value'], 2) ?></b></span>
+              <span class="fm-leaf-sub">Normal <?= number_format($rev['normal_kg'], 1) ?> × <?= number_format($rev['normal_price'], 2) ?> = <b><?= number_format($rev['normal_value'], 2) ?></b></span>
+              <?php endif; ?>
+            </td>
             <td><span class="<?= $statusClass ?>"><?= $statusLabel ?></span></td>
           </tr>
           <?php endforeach; ?>
@@ -1075,6 +1215,16 @@ require_once __DIR__ . '/includes/header.php';
       <code style="background:#fff;padding:1px 5px;border-radius:4px">install/migration_factory_price_receipt.sql</code> to turn them on.
     </div>
     <?php endif; ?>
+    <?php if (!$leafReady): ?>
+    <div style="background:var(--amber-50);border:1px solid var(--amber-200);border-radius:var(--radius-md);padding:10px 14px;margin-bottom:14px;font-size:12px;color:var(--amber-800)">
+      <i class="ti ti-info-circle"></i> Good Leaf pricing and Split Leaf Weight aren't enabled yet — run
+      <code style="background:#fff;padding:1px 5px;border-radius:4px">install/migration_factory_leaf_grades.sql</code> to turn them on.
+    </div>
+    <?php else: ?>
+    <div style="font-size:12px;color:var(--gray-400);margin-bottom:12px">
+      Leave Good Leaf blank if the factory pays a single price this month. The Normal Leaf price is then used for the whole delivery weight.
+    </div>
+    <?php endif; ?>
     <?php if ($factories): ?>
     <?php foreach ($factories as $f): $existing = $priceMap[$f['id']] ?? null; ?>
     <form method="POST" enctype="multipart/form-data" id="price-form-<?= $f['id'] ?>" onsubmit="return fmPrepareReceiptSubmit(<?= $f['id'] ?>)"
@@ -1086,11 +1236,26 @@ require_once __DIR__ . '/includes/header.php';
         <?= sanitize($f['name']) ?>
         <?php if (!$f['is_active']): ?><span style="font-size:11px;color:var(--gray-400);font-weight:400"> (inactive)</span><?php endif; ?>
       </div>
-      <span style="font-size:12px;color:var(--gray-400)">Rs.</span>
-      <input type="number" name="price_per_kg" min="0" step="0.01" required
-             value="<?= $existing ? $existing['price_per_kg'] : '' ?>" placeholder="e.g. 250.00"
-             style="width:120px;font-size:14px;font-weight:700;padding:6px 10px;border:1.5px solid var(--amber-200);border-radius:var(--radius-md);background:var(--amber-50);color:var(--amber-800);text-align:right">
-      <span style="font-size:11px;color:var(--gray-400)">/ kg</span>
+      <label style="display:flex;flex-direction:column;gap:2px;font-size:10.5px;font-weight:600;color:var(--gray-500)">
+        Normal Leaf Price per KG
+        <span style="display:flex;align-items:center;gap:6px">
+          <span style="font-size:12px;color:var(--gray-400);font-weight:400">Rs.</span>
+          <input type="number" name="price_per_kg" min="0" step="0.01" required
+                 value="<?= $existing ? $existing['price_per_kg'] : '' ?>" placeholder="e.g. 136.00"
+                 style="width:120px;font-size:14px;font-weight:700;padding:6px 10px;border:1.5px solid var(--amber-200);border-radius:var(--radius-md);background:var(--amber-50);color:var(--amber-800);text-align:right">
+        </span>
+      </label>
+      <?php if ($leafReady): ?>
+      <label style="display:flex;flex-direction:column;gap:2px;font-size:10.5px;font-weight:600;color:var(--gray-500)">
+        <span>Good Leaf Price per KG <span style="font-weight:400;color:var(--gray-400)">(optional)</span></span>
+        <span style="display:flex;align-items:center;gap:6px">
+          <span style="font-size:12px;color:var(--gray-400);font-weight:400">Rs.</span>
+          <input type="number" name="good_leaf_price_per_kg" min="0" step="0.01"
+                 value="<?= ($existing && $existing['good_leaf_price_per_kg'] !== null) ? $existing['good_leaf_price_per_kg'] : '' ?>" placeholder="e.g. 170.00"
+                 style="width:120px;font-size:14px;font-weight:700;padding:6px 10px;border:1.5px solid var(--green-200, #bbf7d0);border-radius:var(--radius-md);background:var(--green-50);color:var(--green-800);text-align:right">
+        </span>
+      </label>
+      <?php endif; ?>
       <?php if ($receiptColumnReady): ?>
       <input type="file" name="receipt" accept="image/*" id="receipt-input-<?= $f['id'] ?>" style="display:none"
              onchange="fmHandleReceiptChange(this, <?= $f['id'] ?>)">
@@ -1115,13 +1280,14 @@ require_once __DIR__ . '/includes/header.php';
     <div class="card-header"><div class="card-title"><i class="ti ti-history"></i> Price History</div></div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Month</th><th>Factory</th><th style="text-align:right">Price / KG</th><th>Receipt</th><th></th></tr></thead>
+        <thead><tr><th>Month</th><th>Factory</th><th style="text-align:right">Normal Leaf / KG</th><th style="text-align:right">Good Leaf / KG</th><th>Receipt</th><th></th></tr></thead>
         <tbody>
           <?php foreach ($priceHistory as $ph): ?>
           <tr>
             <td><?= date('F Y', strtotime($ph['price_month'])) ?></td>
             <td><?= sanitize($ph['factory_name']) ?></td>
             <td style="text-align:right">Rs. <?= number_format($ph['price_per_kg'], 2) ?></td>
+            <td style="text-align:right"><?= isset($ph['good_leaf_price_per_kg']) ? 'Rs. ' . number_format($ph['good_leaf_price_per_kg'], 2) : '<span style="color:var(--gray-300)">—</span>' ?></td>
             <td>
               <?php if (!empty($ph['receipt_file'] ?? null)): ?>
               <a href="<?= BASE_URL ?>/assets/img/receipts/<?= sanitize($ph['receipt_file']) ?>" target="_blank" style="color:var(--green-600);font-size:12px"><i class="ti ti-file-check"></i> View</a>
@@ -1139,7 +1305,7 @@ require_once __DIR__ . '/includes/header.php';
           </tr>
           <?php endforeach; ?>
           <?php if (!$priceHistory): ?>
-          <tr><td colspan="5"><div class="empty-state"><i class="ti ti-tag"></i><p>No prices set yet</p></div></td></tr>
+          <tr><td colspan="6"><div class="empty-state"><i class="ti ti-tag"></i><p>No prices set yet</p></div></td></tr>
           <?php endif; ?>
         </tbody>
       </table>
@@ -1239,6 +1405,74 @@ function fmPrepareReceiptSubmit(factoryId) {
   }, 150);
   return false;
 }
+
+// ── Deliveries: Good / Normal leaf split ──
+// Normal Leaf = Total − Good Leaf, recalculated live. The estimate uses the
+// same rules as the server (factoryDeliveryRevenue in includes/functions.php):
+// good leaf at the Good Leaf price, falling back to the Normal price when the
+// month has only one price.
+var fmPrices = <?= json_encode((object)($fmPriceJs ?? [])) ?>;
+
+function fmFmtNum(n) {
+  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmToggleSplit(cb) {
+  var row = cb.form.querySelector('.fm-split-row');
+  if (!row) return;
+  row.hidden = !cb.checked;
+  if (cb.checked) {
+    var good = cb.form.querySelector('[name=good_leaf_weight]');
+    if (good) good.focus();
+  }
+  fmSplitUpdate(cb.form);
+}
+
+// Returns an error message (or '') and refreshes the computed fields.
+function fmSplitUpdate(form) {
+  var row = form.querySelector('.fm-split-row');
+  var cb  = form.querySelector('[name=split_leaf]');
+  if (!row || !cb) return '';
+  var out = function (k) { return row.querySelector('[data-split="' + k + '"]'); };
+  var totalIn = form.querySelector('[name=factory_weight]').value.trim();
+  var goodIn  = form.querySelector('[name=good_leaf_weight]').value.trim();
+  var total = totalIn === '' ? null : parseFloat(totalIn);
+  var good  = goodIn === '' ? null : parseFloat(goodIn);
+  var err = '';
+
+  out('total').textContent = total === null ? '—' : fmFmtNum(total) + ' kg';
+  if (!cb.checked) { out('err').hidden = true; return ''; }
+
+  if (total === null)                  err = 'Enter the Total Factory Weight first.';
+  else if (good === null || isNaN(good)) err = 'Enter the Good Leaf weight.';
+  else if (good < 0)                   err = 'Good Leaf weight cannot be negative.';
+  else if (Math.round(good * 100) > Math.round(total * 100))
+                                       err = 'Good Leaf weight cannot exceed the Total Factory Weight.';
+
+  var normal = (total !== null && good !== null && !isNaN(good)) ? total - good : null;
+  out('normal').textContent = (normal === null || err) ? '—' : fmFmtNum(normal) + ' kg';
+
+  var fid = form.querySelector('[name=factory_id]').value;
+  var p   = fmPrices[fid];
+  if (!err && p) {
+    var goodPrice = (p.good === null) ? p.normal : p.good;
+    out('est').textContent = 'Est. value: Rs. ' + fmFmtNum(good * goodPrice + normal * p.normal);
+  } else {
+    out('est').textContent = (!err && fid) ? 'No price set for this month' : '';
+  }
+
+  out('err').textContent = err;
+  out('err').hidden = !err;
+  return err;
+}
+
+function fmValidateSplit(form) {
+  var err = fmSplitUpdate(form);
+  if (err) { alert(err); return false; }
+  return true;
+}
+
+document.querySelectorAll('.fm-split-row').forEach(function (row) { fmSplitUpdate(row.closest('form')); });
 
 function fmShowTab(id, el) {
   document.querySelectorAll('.fm-panel').forEach(function(s) { s.hidden = (s.id !== id); });

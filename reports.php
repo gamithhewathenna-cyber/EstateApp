@@ -64,7 +64,7 @@ $yearlyPay = DB::fetchAll("SELECT DATE_FORMAT(assignment_date,'%Y-%m') as month,
 // try/catch: Factory Management's tables may not exist on every install.
 $finIncome = 0;
 try {
-    $finIncomeRow = DB::fetchOne("SELECT COALESCE(SUM(fd.factory_weight * fp.price_per_kg),0) as total
+    $finIncomeRow = DB::fetchOne("SELECT COALESCE(SUM(" . factoryRevenueSql('fd', 'fp') . "),0) as total
         FROM factory_deliveries fd
         JOIN factory_prices fp ON fp.factory_id=fd.factory_id AND fp.price_month=DATE_FORMAT(fd.delivery_date,'%Y-%m-01')
         WHERE fd.estate_id=? AND fd.factory_weight IS NOT NULL
